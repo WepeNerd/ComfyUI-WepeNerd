@@ -501,7 +501,7 @@ class WN_RippleApply:
     RETURN_TYPES = ("CONDITIONING", "LATENT")
     RETURN_NAMES = ("positive", "latent")
     OUTPUT_TOOLTIPS = (
-        "H3 conditioning: prompt, original window guide at frame 0, each edited frame as a guide at its frame.",
+        "H3 conditioning: prompt, source video, edited anchors and optional audio aligned to the window start.",
         "Empty H3 audio-video latent for the window.",
     )
     DESCRIPTION = (
@@ -510,6 +510,7 @@ class WN_RippleApply:
         "batch, which overrides uploaded edits; a new empty edited_anchor input appears as you connect one. "
         "Use the FL2VA model "
         "with the Ripple LoRA, a BasicGuider (CFG 1) and any H3 sampler. The default prompt works for every edit. "
+        "Connect audio and an H3 audio VAE to add audio guidance at the window start. "
         "Re-runs with new edits reuse the encoded prompt and source clip."
     )
 
@@ -529,16 +530,25 @@ class WN_RippleApply:
                 **{name: ("IMAGE", {"tooltip": f"Exactly one edited image for marker {i}. Overrides its batch or upload."
                                     + ("" if i == 1 else f" Requires marker {i}.")})
                    for i, name in enumerate(EDITED_ANCHOR_NAMES, 1)},
+                "audio": ("AUDIO", {"tooltip": "Optional audio guidance starting at frame 0 of the selected window. "
+                                     "Connect Ripple Clip audio, or audio already trimmed to the same start. "
+                                     "Requires audio_vae; does not replace the saved soundtrack."}),
+                "audio_vae": ("VAE", {"tooltip": "H3 audio VAE for audio guidance, not the video VAE. "
+                                         "Required only when audio is connected."}),
             },
         }
 
-    def apply(self, clip, vae, ripple, prompt, edited_images=None, **edited_anchors):
+    def apply(self, clip, vae, ripple, prompt, edited_images=None, audio=None, audio_vae=None, **edited_anchors):
         import node_helpers
         from comfy_extras.nodes_minimax_h3 import _empty_av_latent
 
         unknown = sorted(set(edited_anchors) - set(EDITED_ANCHOR_NAMES))
         if unknown:
             raise TypeError(f"Unknown Ripple Apply input: {', '.join(unknown)}")
+        if audio is not None and audio_vae is None:
+            raise ValueError("Audio guidance requires an H3 audio VAE connected to audio_vae.")
+        if audio is not None and audio["waveform"].shape[-1] == 0:
+            raise ValueError("Audio guidance is empty. Connect audio for the selected window.")
         width, height, length = ripple["width"], ripple["height"], ripple["length"]
         markers, _ = rc.parse_markers(ripple["markers"], length)
         geometry = ripple["geometry"]
@@ -596,6 +606,14 @@ class WN_RippleApply:
         positive = encode_prompt(clip, prompt)
         keyframes = [{"resolved_frame_index": 0, "latent": encode_source(vae, ripple)}, *keyframes_edit]
         positive = node_helpers.conditioning_set_values(positive, {"minimax_keyframes": keyframes})
+        if audio is not None:
+            from comfy_extras.nodes_minimax_h3 import MiniMaxH3AddGuide
+
+            samples = round(length / rc.FPS * audio["sample_rate"])
+            guide_audio = {**audio, "waveform": audio["waveform"][..., :samples]}
+            positive = MiniMaxH3AddGuide.execute(
+                positive, latent, frame_idx=0, audio_vae=audio_vae, audio=guide_audio).result[0]
+            notes.append("Audio guidance enabled at the window start; saved audio is unchanged.")
         where = ", ".join(f"{m['frame'] + 1} {c}" for m, c in zip(markers, checks))
         cw, ch = geometry["content_rect"][2:]
         text = [f"{len(markers)} edited frame{'s' if len(markers) > 1 else ''} of {length} ({cw}x{ch}): "

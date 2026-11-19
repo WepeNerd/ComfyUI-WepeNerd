@@ -324,6 +324,20 @@ unchanged or potentially mismatched edits.
 Changing only edits reuses the encoded prompt and source window; changing only markers reuses
 Ripple Clip's decoded video where possible.
 
+#### Optional audio guidance
+
+Connect Ripple Clip's `audio` output to Apply's `audio` input and a **Load VAE** node with
+`minimax_h3_audio_vae_fp32.safetensors` to `audio_vae`. Use the H3 audio VAE, not its video VAE.
+Audio becomes a native H3 guide at frame 0 of the selected window. External audio must already
+start at the same moment as that window; Apply trims excess duration before encoding. Shorter
+audio guides only the supplied interval.
+
+With `audio` unconnected, conditioning is unchanged, even if the Ripple context contains audio.
+An audio input requires `audio_vae`; a source without audio continues without audio guidance.
+Ripple Output still saves the original source soundtrack. To save a different track, connect
+it to a separate video saver. Audio guidance may help speech timing, but improved lip sync with
+Ripple and acceleration LoRAs has not yet been verified.
+
 ### Edit and review with local Qwen
 
 The local-editor template has two separate encoder → sampler → decoder branches, fed by

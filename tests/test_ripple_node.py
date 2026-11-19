@@ -357,11 +357,64 @@ class ApplyTest(RippleTest):
 
     def test_apply_declares_one_optional_input_per_anchor(self):
         optional = ripple.WN_RippleApply.INPUT_TYPES()["optional"]
-        self.assertEqual(list(optional), ["edited_images", *(f"edited_anchor_{i}" for i in range(1, ripple.MAX_ANCHORS + 1))])
-        self.assertTrue(all(optional[name][0] == "IMAGE" for name in optional))
+        image_inputs = ["edited_images", *(f"edited_anchor_{i}" for i in range(1, ripple.MAX_ANCHORS + 1))]
+        self.assertEqual(list(optional), [*image_inputs, "audio", "audio_vae"])
+        self.assertTrue(all(optional[name][0] == "IMAGE" for name in image_inputs))
+        self.assertEqual(optional["audio"][0], "AUDIO")
+        self.assertEqual(optional["audio_vae"][0], "VAE")
         with self.assertRaisesRegex(TypeError, "edited_anchor_17"):
             ripple.WN_RippleApply().apply(FakeClip(), FakeVAE(), self.ripple_context([{"id": 1, "frame": 0}]), "prompt",
                                           edited_anchor_17=torch.rand(1,64,96,3))
+
+    def test_audio_requires_vae_before_model_encoding(self):
+        clip, vae = FakeClip(), FakeVAE()
+        context = self.ripple_context([{"id": 1, "frame": 0}])
+        with self.assertRaisesRegex(ValueError, "H3 audio VAE"):
+            ripple.WN_RippleApply().apply(clip, vae, context, "prompt",
+                audio={"waveform": torch.zeros(1, 2, 32000), "sample_rate": 32000})
+        self.assertEqual(clip.encodes, 0)
+        self.assertEqual(vae.frames_encoded, [])
+
+    def test_empty_audio_is_rejected_before_encoding(self):
+        vae = FakeVAE()
+        with self.assertRaisesRegex(ValueError, "Audio guidance is empty"):
+            ripple.WN_RippleApply().apply(FakeClip(), vae,
+                self.ripple_context([{"id": 1, "frame": 0}]), "prompt",
+                audio={"waveform": torch.zeros(1, 2, 0), "sample_rate": 32000}, audio_vae=object())
+        self.assertEqual(vae.frames_encoded, [])
+
+    def test_audio_is_explicit_and_does_not_leak_into_cached_conditioning(self):
+        context = self.ripple_context([{"id": 1, "frame": 3}])
+        context["audio"] = {"waveform": torch.ones(1, 2, 32000), "sample_rate": 32000}
+        clip, vae, node = FakeClip(), FakeVAE(), ripple.WN_RippleApply()
+        edits = torch.rand(1, 64, 96, 3)
+        output = node.apply(clip, vae, context, "prompt", edited_images=edits, audio_vae=object())
+        self.assertTrue(all("audio_latent" not in k for k in output["result"][0][0][1]["minimax_keyframes"]))
+        for count in [1600, 64000]:
+            with self.subTest(samples=count):
+                audio = {"waveform": torch.arange(count).reshape(1, 1, count).float(), "sample_rate": 32000}
+                audio_vae = object()
+                native = Mock()
+                def add_audio(positive, latent, frame_idx, audio_vae, audio):
+                    keyframes = [*positive[0][1]["minimax_keyframes"], {"resolved_frame_index": frame_idx, "audio_latent": audio["waveform"]}]
+                    return types.SimpleNamespace(result=(node_helpers.conditioning_set_values(positive, {"minimax_keyframes": keyframes}),))
+                native.execute.side_effect = add_audio
+                with patch.object(minimax, "MiniMaxH3AddGuide", native, create=True):
+                    result = node.apply(clip, vae, context, "prompt", edited_images=edits, audio=audio, audio_vae=audio_vae)
+                args, kwargs = native.execute.call_args
+                self.assertIs(args[1], result["result"][1])
+                self.assertEqual(kwargs["frame_idx"], 0)
+                self.assertIs(kwargs["audio_vae"], audio_vae)
+                expected = audio["waveform"][..., :round(22 / 24 * 32000)]
+                self.assertTrue(torch.equal(kwargs["audio"]["waveform"], expected))
+                self.assertEqual(audio["waveform"].shape[-1], count)
+                keyframes = result["result"][0][0][1]["minimax_keyframes"]
+                self.assertEqual([k["resolved_frame_index"] for k in keyframes], [0, 3, 0])
+                self.assertTrue(all("latent" in k for k in keyframes[:2]))
+        output = node.apply(clip, vae, context, "prompt", edited_images=edits)
+        self.assertEqual(len(output["result"][0][0][1]["minimax_keyframes"]), 2)
+        self.assertEqual(clip.encodes, 1)
+        self.assertEqual(context["audio"]["waveform"].shape[-1], 32000)
 
     def test_markers_past_the_anchor_inputs_use_their_uploads(self):
         Image.fromarray(np.full((64,96,3),153,np.uint8)).save(self.root/"edit.png")
